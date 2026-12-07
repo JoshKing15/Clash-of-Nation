@@ -628,3 +628,115 @@ async def generate_caption(request: CaptionRequest, _limit=Depends(rate_limit)):
     except Exception as exc:
         log.warning("caption generation failed: %s: %s", type(exc).__name__, str(exc)[:300])
         raise HTTPException(status_code=502, detail="Caption service failed. Please try again.")
+
+# Authenticated automatic editing beta. Reuses the existing authorized-source
+# downloader and transcription services. No publishing is performed.
+import hmac
+import math
+import zipfile
+
+
+def auto_edit_worker(url, folder):
+    source = download(prepare_url(url), folder)
+    duration = probe_duration(source)
+    if duration is None or not math.isfinite(duration) or not 0 < duration <= 60:
+        raise UserFacing("Automatic editing beta supports videos up to 60 seconds.")
+    audio = str(pathlib.Path(folder) / "audio.mp3")
+    extract_audio(source, audio)
+    words = groq_transcribe(audio, "word").get("words", [])
+    segments = groq_transcribe(audio, "segment").get("segments", [])
+    if not words or not segments:
+        raise UserFacing("Speech could not be transcribed; automatic censorship cannot be verified.")
+    def mask(text):
+        return re.sub(r"[A-Za-z]+", lambda m: "*" * len(m.group()) if m.group().lower() in PROFANITY else m.group(), text)
+    intervals = []
+    for word in words:
+        if re.sub(r"[^a-z]", "", str(word.get("word", "")).lower()) in PROFANITY:
+            a = max(0, float(word["start"]) - .08)
+            b = min(duration, float(word["end"]) + .08)
+            if math.isfinite(a) and math.isfinite(b) and a < b:
+                intervals.append((a, b))
+    if len(intervals) > 150:
+        raise UserFacing("Too many censor intervals for automatic editing.")
+    def stamp(t):
+        ms = round(t * 1000)
+        return "%02d:%02d:%02d,%03d" % (ms//3600000, ms//60000%60, ms//1000%60, ms%1000)
+    captions = []
+    for item in segments[:300]:
+        a, b = max(0, float(item["start"])), min(duration, float(item["end"]))
+        if math.isfinite(a) and math.isfinite(b) and a < b:
+            # Remove markup and line breaks from untrusted subtitle text.
+            line = mask(re.sub(r"[<>{}\\\r\n]", " ", str(item.get("text", "")))[:250]).strip()
+            if line:
+                captions.append((a, b, line))
+    if not captions:
+        raise UserFacing("No usable subtitles were returned.")
+    root = pathlib.Path(folder)
+    (root / "captions.srt").write_text("\n\n".join(
+        f"{i}\n{stamp(a)} --> {stamp(b)}\n{line}" for i, (a,b,line) in enumerate(captions, 1))+"\n", encoding="utf-8")
+    enable = "+".join(f"between(t,{a:.3f},{b:.3f})" for a,b in intervals) or "0"
+    graph = ("[0:a]aresample=48000,volume=0:enable='"+enable+"'[clean];"
+             "sine=frequency=1000:sample_rate=48000:duration="+str(duration)+
+             ",volume=0:enable='not("+enable+")'[beep];"
+             "[clean][beep]amix=inputs=2:duration=first:normalize=0[a]")
+    output = root / "edited.mp4"
+    subprocess.run(["ffmpeg","-nostdin","-v","error","-y","-i",str(pathlib.Path(source).resolve()),
+        "-filter_complex",graph,"-map","0:v:0","-map","[a]",
+        "-vf","scale=720:720:force_original_aspect_ratio=decrease:force_divisible_by=2,subtitles=captions.srt,drawtext=text='CLASH OF NATIONS':fontsize=18:fontcolor=white:box=1:boxcolor=black@0.6:x=12:y=12",
+        "-c:v","libx264","-threads","2","-preset","veryfast","-pix_fmt","yuv420p",
+        "-c:a","aac","-movflags","+faststart",str(output.resolve())],
+        cwd=folder,check=True,capture_output=True,timeout=120)
+    return output, captions, len(intervals)
+
+
+class AutoEditRequest(BaseModel):
+    url: str
+    platform: str = "facebook"
+
+
+@app.post("/api/auto-edit")
+async def auto_edit(request: AutoEditRequest, raw: Request, _limit=Depends(rate_limit)):
+    secret = os.getenv("AUTO_EDIT_TOKEN", "")
+    if not secret:
+        raise HTTPException(503, "Automatic editing is not configured.")
+    if not hmac.compare_digest(raw.headers.get("Authorization", ""), "Bearer " + secret):
+        raise HTTPException(401, "Invalid automatic editing token.")
+    if not os.getenv("GROQ_API_KEY"):
+        raise HTTPException(503, "Cloud transcription is not configured.")
+    if len(request.url) > 2048:
+        raise HTTPException(400, "URL too long.")
+    if not JOBS.try_acquire():
+        raise busy()
+    # Keep ownership of the slot and directory inside the worker, including
+    # after a client disconnect. Return bounded bytes instead of a dangling file.
+    def work():
+        try:
+            with tempfile.TemporaryDirectory(prefix="clash-auto-") as folder:
+                output, captions, censored = auto_edit_worker(request.url, folder)
+                if output.stat().st_size > MAX_BYTES:
+                    raise UserFacing("Edited video exceeds the output size limit.")
+                context = " ".join(line for _, _, line in captions)[:2000]
+                result = asyncio.run(generate_caption(CaptionRequest(
+                    video_context=context, platform=request.platform), None))
+                archive = pathlib.Path(folder) / "clash-edit.zip"
+                with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as z:
+                    z.write(output, "edited.mp4")
+                    z.write(pathlib.Path(folder) / "captions.srt", "captions.srt")
+                    z.writestr("caption.txt", result["caption"])
+                    z.writestr("review.json", json.dumps({"censored_intervals": censored,
+                        "review_required": True, "caption_basis": "speech transcript"}))
+                return archive.read_bytes()
+        finally:
+            JOBS.release()
+    try:
+        data = await asyncio.shield(asyncio.to_thread(work))
+    except UserFacing as exc:
+        raise HTTPException(422, str(exc)[:180])
+    except HTTPException:
+        raise
+    except Exception:
+        log.exception("Automatic editing failed")
+        raise HTTPException(422, "Automatic editing failed; no completed video returned.")
+    from fastapi.responses import Response
+    return Response(data, media_type="application/zip",
+                    headers={"Content-Disposition": 'attachment; filename="clash-edit.zip"'})
